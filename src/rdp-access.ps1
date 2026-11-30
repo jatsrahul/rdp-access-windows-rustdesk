@@ -73,6 +73,8 @@ function Get-EditionId {
 }
 
 function Test-HomeEdition {
+  # RDPACCESS_FORCE_HOME is only for the automated tests (they run on a non-Home Windows).
+  if ($env:RDPACCESS_FORCE_HOME -eq '1') { return $true }
   return ($HomeEditions -contains (Get-EditionId))
 }
 
@@ -125,6 +127,10 @@ function Set-RdpOn {
 function Set-RdpOff {
   Set-ItemProperty -Path $TsKey -Name 'fDenyTSConnections' -Value 1 -Type DWord
   try { Disable-NetFirewallRule -Group '@FirewallAPI.dll,-28752' -ErrorAction Stop } catch { }
+  # On Windows Home the way in is RustDesk, so "off" stops that too.
+  if ((Test-HomeEdition) -and (Get-Service -Name 'RustDesk' -ErrorAction SilentlyContinue)) {
+    try { Set-Service -Name 'RustDesk' -StartupType Manual; Stop-Service -Name 'RustDesk' -Force } catch { }
+  }
 }
 
 function Set-RdpUser([string]$User, [string]$Plain, [bool]$MakeAdmin) {
@@ -237,6 +243,76 @@ function Start-TailscaleLogin {
   return ''
 }
 
+# ---------------------------------------------------------------- RustDesk (Windows Home only)
+
+# Windows Home has no Remote Desktop host, so on Home the laptop is reached with RustDesk instead:
+# free, open source, runs as a Windows service, and uses the same saved password.
+
+function Get-RustDeskExe {
+  $p = Join-Path $env:ProgramFiles 'RustDesk\rustdesk.exe'
+  if (Test-Path $p) { return $p }
+  return $null
+}
+
+function Install-RustDesk {
+  if (Get-RustDeskExe) { return }
+  $winget = Get-Command winget.exe -ErrorAction SilentlyContinue
+  if ($winget) {
+    try {
+      & $winget.Source install --id RustDesk.RustDesk -e --silent --accept-package-agreements --accept-source-agreements | Out-Null
+    } catch { Write-Log "winget RustDesk: $($_.Exception.Message)" }
+  }
+  if (Get-RustDeskExe) { return }
+  # Fallback: the official installer from RustDesk's GitHub releases.
+  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+  $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/rustdesk/rustdesk/releases/latest' -UseBasicParsing -Headers @{ 'User-Agent' = 'rdp-access-windows' }
+  $asset = $rel.assets | Where-Object { $_.name -match '^rustdesk-[0-9.]+-x86_64\.exe$' } | Select-Object -First 1
+  if (-not $asset) { throw 'Could not find the RustDesk installer. Install it from https://rustdesk.com and run: rdp-access repair' }
+  $exe = Join-Path $env:TEMP 'rustdesk-setup.exe'
+  Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $exe -UseBasicParsing
+  $sig = Get-AuthenticodeSignature -FilePath $exe
+  if ($sig.Status -ne 'Valid') {
+    Remove-Item $exe -Force -ErrorAction SilentlyContinue
+    throw 'The RustDesk installer did not pass its signature check, so it was not installed.'
+  }
+  Start-Process -FilePath $exe -ArgumentList '--silent-install' -Wait
+  for ($i = 0; $i -lt 30 -and -not (Get-RustDeskExe); $i++) { Start-Sleep -Seconds 2 }
+  Remove-Item $exe -Force -ErrorAction SilentlyContinue
+  if (-not (Get-RustDeskExe)) { throw 'RustDesk could not be installed. Install it from https://rustdesk.com and run: rdp-access repair' }
+}
+
+function Start-RustDeskService {
+  $exe = Get-RustDeskExe
+  if (-not $exe) { return }
+  $svc = Get-Service -Name 'RustDesk' -ErrorAction SilentlyContinue
+  if (-not $svc) {
+    Start-Process -FilePath $exe -ArgumentList '--install-service' -Wait
+    for ($i = 0; $i -lt 15 -and -not (Get-Service -Name 'RustDesk' -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 2 }
+    $svc = Get-Service -Name 'RustDesk' -ErrorAction SilentlyContinue
+  }
+  if ($svc) {
+    Set-Service -Name 'RustDesk' -StartupType Automatic
+    if ($svc.Status -ne 'Running') { Start-Service -Name 'RustDesk' }
+  }
+}
+
+function Get-RustDeskId {
+  $exe = Get-RustDeskExe
+  if (-not $exe) { return '' }
+  try {
+    $id = ((& $exe --get-id | Out-String) -replace '[^0-9]', '')
+    return $id
+  } catch { return '' }
+}
+
+function Set-RustDesk([string]$Plain, [bool]$Interactive) {
+  if ($Interactive) { Install-RustDesk }
+  if (-not (Get-RustDeskExe)) { throw 'RustDesk is not installed yet. Run: rdp-access repair' }
+  Start-RustDeskService
+  # Same password as the one saved on the settings page; set again on every run so it cannot drift.
+  Start-Process -FilePath (Get-RustDeskExe) -ArgumentList @('--password', $Plain) -Wait -WindowStyle Hidden
+}
+
 # ---------------------------------------------------------------- self-heal task and install
 
 function Register-HealTask {
@@ -274,11 +350,11 @@ function Invoke-Apply($Cfg, [bool]$Interactive) {
   try { Set-StayAwake } catch { $problems += "Power: $($_.Exception.Message)" }
   try { Set-PcName $Cfg.computerName } catch { $problems += "Laptop name: $($_.Exception.Message)" }
   if (Test-HomeEdition) {
-    $problems += 'This is Windows Home, which cannot receive Remote Desktop connections. Upgrade to Windows Pro (Settings > System > Activation); it switches on by itself after that.'
+    try { Set-RustDesk $plain $Interactive } catch { $problems += "RustDesk: $($_.Exception.Message)" }
   } else {
     try { Set-RdpOn } catch { $problems += "Remote Desktop: $($_.Exception.Message)" }
   }
-  if ($Cfg.tailscale) {
+  if ($Cfg.tailscale -and -not (Test-HomeEdition)) {
     try {
       if ($Interactive) { Install-Tailscale }
       Start-TailscaleService
@@ -299,11 +375,21 @@ function Get-Status {
   $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 
   $editionDetail = Get-EditionId
-  if ($isHome) { $editionDetail += ' - cannot receive Remote Desktop. Upgrade to Pro.' }
-  $items += @{ name = 'Windows edition'; ok = (-not $isHome); detail = $editionDetail }
-  $items += @{ name = 'Remote Desktop switched on'; ok = $rdpOn; detail = '' }
-  $items += @{ name = 'Remote Desktop service running'; ok = ($svc -and $svc.Status -eq 'Running'); detail = '' }
-  $items += @{ name = 'Firewall allows Remote Desktop'; ok = $fw; detail = '' }
+  $rustId = ''
+  if ($isHome) {
+    $editionDetail += ' - Home has no Remote Desktop host, so this laptop is reached with RustDesk'
+    $rsvc = Get-Service -Name 'RustDesk' -ErrorAction SilentlyContinue
+    $rustId = Get-RustDeskId
+    $items += @{ name = 'Windows edition'; ok = $true; detail = $editionDetail }
+    $items += @{ name = 'RustDesk installed'; ok = [bool](Get-RustDeskExe); detail = '' }
+    $items += @{ name = 'RustDesk service running'; ok = [bool]($rsvc -and $rsvc.Status -eq 'Running'); detail = '' }
+    $items += @{ name = 'RustDesk ID ready'; ok = [bool]$rustId; detail = $rustId }
+  } else {
+    $items += @{ name = 'Windows edition'; ok = $true; detail = $editionDetail }
+    $items += @{ name = 'Remote Desktop switched on'; ok = $rdpOn; detail = '' }
+    $items += @{ name = 'Remote Desktop service running'; ok = [bool]($svc -and $svc.Status -eq 'Running'); detail = '' }
+    $items += @{ name = 'Firewall allows Remote Desktop'; ok = $fw; detail = '' }
+  }
 
   if ($cfg) {
     $u = Get-LocalUser -Name $cfg.user -ErrorAction SilentlyContinue
@@ -323,7 +409,7 @@ function Get-Status {
   $items += @{ name = 'Self-heal task installed'; ok = [bool]($task -and $task.State -ne 'Disabled'); detail = 'Runs at startup, every hour and daily at 09:00' }
 
   $t = Get-TailscaleState
-  $wantTs = ($cfg -and $cfg.tailscale)
+  $wantTs = ($cfg -and $cfg.tailscale -and -not $isHome)
   if ($wantTs) {
     $items += @{ name = 'Tailscale installed'; ok = $t.installed; detail = '' }
     $tsDetail = $t.ip
@@ -331,7 +417,7 @@ function Get-Status {
     $items += @{ name = 'Tailscale signed in and connected'; ok = ($t.state -eq 'Running'); detail = $tsDetail }
   }
 
-  $connect = @{ sameNetwork = $env:COMPUTERNAME; anywhere = ''; user = '' }
+  $connect = @{ sameNetwork = $env:COMPUTERNAME; anywhere = ''; user = ''; rustdeskId = $rustId }
   if ($pending) { $connect.sameNetwork = Get-PendingName }
   if ($t.state -eq 'Running') { if ($t.dns) { $connect.anywhere = $t.dns } else { $connect.anywhere = $t.ip } }
   if ($cfg) { $connect.user = $cfg.user }
@@ -368,13 +454,20 @@ function Show-Status {
   }
   Write-Host ''
   Write-Host ("Restart needed:   {0}" -f $(if ($s.rebootNeeded) { 'YES - restart this laptop once' } else { 'no' }))
-  Write-Host ("Tailscale needed: {0}" -f $(if ($s.tailscaleNeeded) { 'yes (to connect from another network)' } else { 'no (same Wi-Fi / office network only)' }))
+  Write-Host ("Tailscale needed: {0}" -f $(if ($s.tailscaleNeeded) { 'yes (to connect from another network)' } elseif ($s.isHome) { 'no (RustDesk connects from anywhere by itself)' } else { 'no (same Wi-Fi / office network only)' }))
   Write-Host ''
-  Write-Host 'Connect with the Windows App (Mac) or Remote Desktop Connection (Windows):'
-  Write-Host "  PC name, same network : $($s.connect.sameNetwork)"
-  if ($s.connect.anywhere) { Write-Host "  PC name, anywhere     : $($s.connect.anywhere)   (the other device must be signed in to the same Tailscale account)" }
-  if ($s.connect.user) { Write-Host "  User name             : $($s.connect.user)" }
-  Write-Host '  Password              : run "rdp-access gui" and press Show'
+  if ($s.isHome) {
+    Write-Host 'This is Windows Home. Connect with the RustDesk app (Mac, Windows, phone) from https://rustdesk.com :'
+    Write-Host "  RustDesk ID           : $($s.connect.rustdeskId)"
+    Write-Host '  Password              : the saved one (run "rdp-access gui" and press Show)'
+    if ($s.connect.user) { Write-Host "  Windows sign-in       : $($s.connect.user), same password" }
+  } else {
+    Write-Host 'Connect with the Windows App (Mac) or Remote Desktop Connection (Windows):'
+    Write-Host "  PC name, same network : $($s.connect.sameNetwork)"
+    if ($s.connect.anywhere) { Write-Host "  PC name, anywhere     : $($s.connect.anywhere)   (the other device must be signed in to the same Tailscale account)" }
+    if ($s.connect.user) { Write-Host "  User name             : $($s.connect.user)" }
+    Write-Host '  Password              : run "rdp-access gui" and press Show'
+  }
   Write-Host ''
   Write-Host 'Commands: rdp-access gui | status | repair | off | uninstall'
 }
@@ -430,7 +523,7 @@ function Save-FromPage($Body) {
   Save-Config $cfg
   $problems = @(Invoke-Apply $cfg $true)
   $loginUrl = ''
-  if ($cfg.tailscale -and (Get-TailscaleExe) -and ((Get-TailscaleState).state -ne 'Running')) {
+  if ($cfg.tailscale -and -not (Test-HomeEdition) -and (Get-TailscaleExe) -and ((Get-TailscaleState).state -ne 'Running')) {
     $loginUrl = Start-TailscaleLogin
   }
   Write-Log "Settings saved from the page. Problems: $($problems.Count)"
@@ -441,6 +534,9 @@ function Start-Gui {
   $probe = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
   $probe.Start(); $port = $probe.LocalEndpoint.Port; $probe.Stop()
   $token = [Guid]::NewGuid().ToString('N')
+  # The three RDPACCESS_TEST_* settings exist only so the automated tests can drive this page.
+  if ($env:RDPACCESS_TEST_PORT) { $port = [int]$env:RDPACCESS_TEST_PORT }
+  if ($env:RDPACCESS_TEST_TOKEN) { $token = $env:RDPACCESS_TEST_TOKEN }
   $base = "http://127.0.0.1:$port/"
   $listener = New-Object Net.HttpListener
   $listener.Prefixes.Add($base)
@@ -449,7 +545,7 @@ function Start-Gui {
   Write-Host ''
   Write-Host "Settings page: $url"
   Write-Host 'It only works on this laptop. This window closes the page when you are done (or press Ctrl+C).'
-  Start-Process $url
+  if ($env:RDPACCESS_TEST_NOBROWSER -ne '1') { Start-Process $url }
   $html = Get-Content -Path (Join-Path $PSScriptRoot 'gui.html') -Raw -Encoding UTF8
   $lastHit = Get-Date
   $done = $false

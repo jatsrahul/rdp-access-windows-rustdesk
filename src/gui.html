@@ -74,7 +74,7 @@
   <section>
     <h2>How to connect</h2>
     <table id="connect"></table>
-    <div class="hint">Mac: Windows App. Windows: Remote Desktop Connection. To open this page again: <code>rdp-access gui</code></div>
+    <div class="hint">To open this page again: <code>rdp-access gui</code></div>
   </section>
 </main>
 <script>
@@ -105,7 +105,7 @@ function render(s, fillForm) {
   }).join('');
   $('needs').innerHTML =
     '<b>Restart needed:</b> ' + (s.rebootNeeded ? 'Yes, restart this laptop once.' : 'No.') + '<br>' +
-    '<b>Tailscale needed:</b> ' + (s.tailscaleNeeded ? 'Yes, for connecting from another network.' : 'No (same network only).') +
+    '<b>Tailscale needed:</b> ' + (s.tailscaleNeeded ? 'Yes, for connecting from another network.' : (s.isHome ? 'No. RustDesk connects from anywhere by itself.' : 'No (same network only).')) +
     (s.tailscaleNeeded && s.tailscaleState !== 'Running' ? ' <button id="tsBtn">Sign in to Tailscale</button>' : '');
   var tsBtn = $('tsBtn');
   if (tsBtn) tsBtn.onclick = function () {
@@ -116,6 +116,14 @@ function render(s, fillForm) {
       setTimeout(refresh, 4000);
     });
   };
+  if (s.isHome) {
+    $('connect').innerHTML =
+      '<tr><td colspan="2">This is Windows Home, so use the <b>RustDesk</b> app on the other device (rustdesk.com), not the Windows App.</td></tr>' +
+      '<tr><td>RustDesk ID</td><td><b>' + esc(s.connect.rustdeskId || 'not ready yet') + '</b></td></tr>' +
+      '<tr><td>Password</td><td>The one saved above</td></tr>' +
+      (s.connect.user ? '<tr><td>Windows sign-in</td><td><b>' + esc(s.connect.user) + '</b>, same password</td></tr>' : '');
+    return;
+  }
   var rows = '<tr><td>PC name (same network)</td><td><b>' + esc(s.connect.sameNetwork) + '</b></td></tr>';
   if (s.connect.anywhere) rows += '<tr><td>PC name (anywhere)</td><td><b>' + esc(s.connect.anywhere) + '</b><br><span class="detail">The other device must be signed in to the same Tailscale account.</span></td></tr>';
   if (s.connect.user) rows += '<tr><td>User name</td><td><b>' + esc(s.connect.user) + '</b></td></tr>';

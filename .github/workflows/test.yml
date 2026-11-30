@@ -1,0 +1,29 @@
+name: test
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: ${{ matrix.os }} / ${{ matrix.mode }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+        mode: [pro, home]
+    steps:
+      - uses: actions/checkout@v4
+      - name: End-to-end test (Windows PowerShell 5.1)
+        shell: cmd
+        run: |
+          if "${{ matrix.mode }}"=="home" (
+            powershell -NoProfile -ExecutionPolicy Bypass -File tests\ci.ps1 -HomeMode
+          ) else (
+            powershell -NoProfile -ExecutionPolicy Bypass -File tests\ci.ps1
+          )
