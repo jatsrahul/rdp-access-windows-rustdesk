@@ -279,11 +279,28 @@ function Install-RustDesk {
   if (Get-RustDeskExe) { return }
   # Fallback: the official installer from RustDesk's GitHub releases.
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-  $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/rustdesk/rustdesk/releases/latest' -UseBasicParsing -Headers @{ 'User-Agent' = 'rdp-access-windows' }
-  $asset = $rel.assets | Where-Object { $_.name -match '^rustdesk-[0-9.]+-x86_64\.exe$' } | Select-Object -First 1
-  if (-not $asset) { throw 'Could not find the RustDesk installer. Install it from https://rustdesk.com and run: rdp-access repair' }
+  $url = ''
+  try {
+    # The "latest" page redirects to the newest version; no API (and no API limit) involved.
+    $req = [Net.HttpWebRequest]::Create('https://github.com/rustdesk/rustdesk/releases/latest')
+    $req.AllowAutoRedirect = $false
+    $req.UserAgent = 'rdp-access-windows'
+    $resp = $req.GetResponse()
+    $loc = [string]$resp.Headers['Location']
+    $resp.Close()
+    if ($loc -match '/tag/([0-9][0-9A-Za-z.\-]*)$') {
+      $ver = $Matches[1]
+      $url = "https://github.com/rustdesk/rustdesk/releases/download/$ver/rustdesk-$ver-x86_64.exe"
+    }
+  } catch { Write-Log "RustDesk latest lookup: $($_.Exception.Message)" }
+  if (-not $url) {
+    $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/rustdesk/rustdesk/releases/latest' -UseBasicParsing -Headers @{ 'User-Agent' = 'rdp-access-windows' }
+    $asset = $rel.assets | Where-Object { $_.name -match '^rustdesk-[0-9.]+-x86_64\.exe$' } | Select-Object -First 1
+    if ($asset) { $url = $asset.browser_download_url }
+  }
+  if (-not $url) { throw 'Could not find the RustDesk installer. Install it from https://rustdesk.com and run: rdp-access repair' }
   $exe = Join-Path $env:TEMP 'rustdesk-setup.exe'
-  Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $exe -UseBasicParsing
+  Invoke-WebRequest -Uri $url -OutFile $exe -UseBasicParsing
   $sig = Get-AuthenticodeSignature -FilePath $exe
   if ($sig.Status -ne 'Valid') {
     Remove-Item $exe -Force -ErrorAction SilentlyContinue
@@ -298,16 +315,22 @@ function Install-RustDesk {
 function Start-RustDeskService {
   $exe = Get-RustDeskExe
   if (-not $exe) { return }
-  $svc = Get-Service -Name 'RustDesk' -ErrorAction SilentlyContinue
-  if (-not $svc) {
+  if (-not (Get-Service -Name 'RustDesk' -ErrorAction SilentlyContinue)) {
     Invoke-Timed $exe @('--install-service') 60
-    for ($i = 0; $i -lt 15 -and -not (Get-Service -Name 'RustDesk' -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 2 }
-    $svc = Get-Service -Name 'RustDesk' -ErrorAction SilentlyContinue
   }
-  if ($svc) {
-    Set-Service -Name 'RustDesk' -StartupType Automatic
-    if ($svc.Status -ne 'Running') { Start-Service -Name 'RustDesk' }
+  # Right after an install the service can still be registering, so try for up to a minute.
+  $lastError = ''
+  for ($i = 0; $i -lt 20; $i++) {
+    try {
+      $svc = Get-Service -Name 'RustDesk' -ErrorAction Stop
+      if ($svc.StartType -ne 'Automatic') { Set-Service -Name 'RustDesk' -StartupType Automatic -ErrorAction Stop }
+      if ($svc.Status -ne 'Running') { Start-Service -Name 'RustDesk' -ErrorAction Stop }
+      $svc.Refresh()
+      if ((Get-Service -Name 'RustDesk').Status -eq 'Running') { return }
+    } catch { $lastError = $_.Exception.Message }
+    Start-Sleep -Seconds 3
   }
+  throw "The RustDesk service did not start. $lastError"
 }
 
 function Get-RustDeskId {
