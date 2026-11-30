@@ -28,9 +28,14 @@ $env:RDPACCESS_TEST_NOBROWSER = '1'
 if ($HomeMode) { $env:RDPACCESS_FORCE_HOME = '1' }
 
 function Test-Cred([string]$U, [string]$P) {
-  Add-Type -AssemblyName System.DirectoryServices.AccountManagement
-  $ctx = New-Object System.DirectoryServices.AccountManagement.PrincipalContext('Machine')
-  try { return $ctx.ValidateCredentials($U, $P) } finally { $ctx.Dispose() }
+  if (-not ('CiTest.Native' -as [type])) {
+    Add-Type -Namespace CiTest -Name Native -MemberDefinition @'
+[DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+public static extern bool LogonUser(string user, string domain, string password, int logonType, int provider, out IntPtr token);
+'@
+  }
+  $token = [IntPtr]::Zero
+  return [CiTest.Native]::LogonUser($U, '.', $P, 3, 0, [ref]$token)
 }
 function Post($Route, $Body) {
   if ($null -eq $Body) { $Body = @{} }
@@ -153,7 +158,10 @@ function Check-Healed([string]$How) {
   if (-not $HomeMode) { Check "$How : Remote Desktop back on" (RdpOn) }
 }
 Break-It
+Enable-LocalUser -Name $user
 Check 'Break worked (password no longer signs in)' (-not (Test-Cred $user $pass))
+Check 'Break worked (changed password signs in)' (Test-Cred $user 'Someone-Changed-It-99!')
+Disable-LocalUser -Name $user
 (Run $appPs1 'heal' 300) | Out-Null
 Check-Healed 'Heal command'
 

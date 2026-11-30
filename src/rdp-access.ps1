@@ -93,11 +93,19 @@ function Get-PendingName {
 }
 
 function Test-Credential([string]$User, [string]$Plain) {
+  # Asks Windows itself to sign in with this user and password (nothing is shown or opened).
   try {
-    Add-Type -AssemblyName System.DirectoryServices.AccountManagement
-    $ctx = New-Object System.DirectoryServices.AccountManagement.PrincipalContext('Machine')
-    $ok = $ctx.ValidateCredentials($User, $Plain)
-    $ctx.Dispose()
+    if (-not ('RdpAccess.Native' -as [type])) {
+      Add-Type -Namespace RdpAccess -Name Native -MemberDefinition @'
+[DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+public static extern bool LogonUser(string user, string domain, string password, int logonType, int provider, out IntPtr token);
+[DllImport("kernel32.dll")]
+public static extern bool CloseHandle(IntPtr handle);
+'@
+    }
+    $token = [IntPtr]::Zero
+    $ok = [RdpAccess.Native]::LogonUser($User, '.', $Plain, 3, 0, [ref]$token)
+    if ($ok) { [void][RdpAccess.Native]::CloseHandle($token) }
     return $ok
   } catch { return $false }
 }
@@ -139,9 +147,9 @@ function Set-RdpUser([string]$User, [string]$Plain, [bool]$MakeAdmin) {
   if ($null -eq $existing) {
     New-LocalUser -Name $User -Password $secure -PasswordNeverExpires -AccountNeverExpires -Description 'Remote Desktop user (rdp-access-windows)' | Out-Null
   } else {
+    if (-not $existing.Enabled) { Enable-LocalUser -Name $User }
     if (-not (Test-Credential $User $Plain)) { Set-LocalUser -Name $User -Password $secure }
     Set-LocalUser -Name $User -PasswordNeverExpires $true
-    if (-not $existing.Enabled) { Enable-LocalUser -Name $User }
   }
   & net.exe user $User /active:yes | Out-Null
   $groups = @('S-1-5-32-555')              # Remote Desktop Users
@@ -248,6 +256,12 @@ function Start-TailscaleLogin {
 # Windows Home has no Remote Desktop host, so on Home the laptop is reached with RustDesk instead:
 # free, open source, runs as a Windows service, and uses the same saved password.
 
+function Invoke-Timed([string]$File, [string[]]$Arguments, [int]$Seconds) {
+  # Runs a program hidden and waits for that program only (not for helpers it leaves running), up to a time limit.
+  $p = Start-Process -FilePath $File -ArgumentList $Arguments -PassThru -WindowStyle Hidden
+  if (-not $p.WaitForExit($Seconds * 1000)) { Write-Log "Still running after $Seconds s: $(Split-Path $File -Leaf) $($Arguments[0])" }
+}
+
 function Get-RustDeskExe {
   $p = Join-Path $env:ProgramFiles 'RustDesk\rustdesk.exe'
   if (Test-Path $p) { return $p }
@@ -275,7 +289,7 @@ function Install-RustDesk {
     Remove-Item $exe -Force -ErrorAction SilentlyContinue
     throw 'The RustDesk installer did not pass its signature check, so it was not installed.'
   }
-  Start-Process -FilePath $exe -ArgumentList '--silent-install' -Wait
+  Invoke-Timed $exe @('--silent-install') 180
   for ($i = 0; $i -lt 30 -and -not (Get-RustDeskExe); $i++) { Start-Sleep -Seconds 2 }
   Remove-Item $exe -Force -ErrorAction SilentlyContinue
   if (-not (Get-RustDeskExe)) { throw 'RustDesk could not be installed. Install it from https://rustdesk.com and run: rdp-access repair' }
@@ -286,7 +300,7 @@ function Start-RustDeskService {
   if (-not $exe) { return }
   $svc = Get-Service -Name 'RustDesk' -ErrorAction SilentlyContinue
   if (-not $svc) {
-    Start-Process -FilePath $exe -ArgumentList '--install-service' -Wait
+    Invoke-Timed $exe @('--install-service') 60
     for ($i = 0; $i -lt 15 -and -not (Get-Service -Name 'RustDesk' -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 2 }
     $svc = Get-Service -Name 'RustDesk' -ErrorAction SilentlyContinue
   }
@@ -300,7 +314,12 @@ function Get-RustDeskId {
   $exe = Get-RustDeskExe
   if (-not $exe) { return '' }
   try {
-    $id = ((& $exe --get-id | Out-String) -replace '[^0-9]', '')
+    $out = Join-Path $env:TEMP 'rdp-access-rustdesk-id.txt'
+    Remove-Item $out -Force -ErrorAction SilentlyContinue
+    $p = Start-Process -FilePath $exe -ArgumentList '--get-id' -PassThru -WindowStyle Hidden -RedirectStandardOutput $out
+    if (-not $p.WaitForExit(20000)) { try { $p.Kill() } catch { } }
+    $id = ''
+    if (Test-Path $out) { $id = ((Get-Content $out -Raw) -replace '[^0-9]', '') }
     return $id
   } catch { return '' }
 }
@@ -310,7 +329,7 @@ function Set-RustDesk([string]$Plain, [bool]$Interactive) {
   if (-not (Get-RustDeskExe)) { throw 'RustDesk is not installed yet. Run: rdp-access repair' }
   Start-RustDeskService
   # Same password as the one saved on the settings page; set again on every run so it cannot drift.
-  Start-Process -FilePath (Get-RustDeskExe) -ArgumentList @('--password', $Plain) -Wait -WindowStyle Hidden
+  Invoke-Timed (Get-RustDeskExe) @('--password', $Plain) 30
 }
 
 # ---------------------------------------------------------------- self-heal task and install
