@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RDP access for this laptop</title>
+<style>
+  body { font-family: Segoe UI, system-ui, sans-serif; background: #f4f5f7; color: #1c1e21; margin: 0; }
+  main { max-width: 640px; margin: 32px auto; padding: 0 16px 48px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  p.sub { color: #5a6068; margin: 0 0 20px; }
+  section { background: #fff; border: 1px solid #dcdfe4; border-radius: 10px; padding: 18px 20px; margin-bottom: 16px; }
+  h2 { font-size: 15px; margin: 0 0 12px; }
+  label { display: block; font-size: 13px; font-weight: 600; margin: 12px 0 4px; }
+  input[type=text], input[type=password] { width: 100%; box-sizing: border-box; padding: 9px 10px; font-size: 14px; border: 1px solid #b9bec6; border-radius: 6px; }
+  .hint { font-size: 12px; color: #5a6068; margin-top: 4px; }
+  .row { display: flex; gap: 8px; }
+  .row input { flex: 1; }
+  .check { display: flex; gap: 8px; align-items: flex-start; font-weight: 400; font-size: 13px; }
+  button { padding: 9px 16px; font-size: 14px; border-radius: 6px; border: 1px solid #b9bec6; background: #fff; cursor: pointer; }
+  button.primary { background: #1a5fd0; border-color: #1a5fd0; color: #fff; font-weight: 600; }
+  button:disabled { opacity: .6; cursor: default; }
+  ul.status { list-style: none; padding: 0; margin: 0; font-size: 13px; }
+  ul.status li { padding: 5px 0; border-bottom: 1px solid #eef0f3; }
+  ul.status li:last-child { border-bottom: 0; }
+  .ok { color: #17803d; font-weight: 600; }
+  .fix { color: #b45309; font-weight: 600; }
+  .detail { color: #5a6068; }
+  .msg { font-size: 13px; margin-top: 12px; }
+  .err { color: #b42318; }
+  table { font-size: 13px; border-collapse: collapse; }
+  td { padding: 3px 14px 3px 0; vertical-align: top; }
+  code { background: #eef0f3; padding: 1px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>RDP access for this laptop</h1>
+  <p class="sub">This page runs only on this laptop. Nothing here is sent to the internet.</p>
+
+  <section>
+    <h2>Name and password</h2>
+    <label for="computerName">Laptop name</label>
+    <input type="text" id="computerName" maxlength="15" autocomplete="off">
+    <div class="hint">What you type as "PC name" on the other device. Changing it needs one restart.</div>
+
+    <label for="user">User name</label>
+    <input type="text" id="user" maxlength="20" autocomplete="off">
+    <div class="hint">A new name creates a new Windows user. An existing name keeps that user and <b>changes its password</b> to the one below.</div>
+
+    <label for="password">Password</label>
+    <div class="row">
+      <input type="password" id="password" autocomplete="new-password">
+      <button type="button" id="showBtn">Show</button>
+    </div>
+    <div class="hint" id="pwHint">At least 8 characters.</div>
+
+    <label class="check"><input type="checkbox" id="makeAdmin"> <span>Make this user an administrator on this laptop</span></label>
+    <label class="check"><input type="checkbox" id="tailscale"> <span>Connect from other networks too (installs Tailscale; needs a one-time Tailscale sign-in). Leave off if you only connect on the same Wi-Fi or office network.</span></label>
+
+    <div style="margin-top:16px" class="row">
+      <button class="primary" id="saveBtn">Save</button>
+      <button id="closeBtn">Close</button>
+    </div>
+    <div class="msg" id="msg"></div>
+  </section>
+
+  <section>
+    <h2>Status</h2>
+    <ul class="status" id="status"><li>Loading...</li></ul>
+    <div class="msg" id="needs"></div>
+  </section>
+
+  <section>
+    <h2>How to connect</h2>
+    <table id="connect"></table>
+    <div class="hint">Mac: Windows App. Windows: Remote Desktop Connection. To open this page again: <code>rdp-access gui</code></div>
+  </section>
+</main>
+<script>
+var $ = function (id) { return document.getElementById(id); };
+var revealed = false;
+
+function esc(s) { var d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
+
+function post(route, body) {
+  return fetch(route, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) })
+    .then(function (r) { return r.json(); });
+}
+
+function render(s, fillForm) {
+  if (fillForm) {
+    $('computerName').value = s.config.computerName || '';
+    $('user').value = s.config.user || '';
+    $('makeAdmin').checked = !!s.config.makeAdmin;
+    $('tailscale').checked = !!s.config.tailscale;
+    if (s.config.hasPassword) {
+      $('password').placeholder = 'Saved. Press Show to see it, or type a new one.';
+      $('pwHint').textContent = 'Leave empty to keep the saved password.';
+    }
+  }
+  $('status').innerHTML = s.items.map(function (i) {
+    return '<li><span class="' + (i.ok ? 'ok">OK' : 'fix">Needs attention') + '</span> &nbsp;' + esc(i.name) +
+      (i.detail ? ' <span class="detail">- ' + esc(i.detail) + '</span>' : '') + '</li>';
+  }).join('');
+  $('needs').innerHTML =
+    '<b>Restart needed:</b> ' + (s.rebootNeeded ? 'Yes, restart this laptop once.' : 'No.') + '<br>' +
+    '<b>Tailscale needed:</b> ' + (s.tailscaleNeeded ? 'Yes, for connecting from another network.' : 'No (same network only).') +
+    (s.tailscaleNeeded && s.tailscaleState !== 'Running' ? ' <button id="tsBtn">Sign in to Tailscale</button>' : '');
+  var tsBtn = $('tsBtn');
+  if (tsBtn) tsBtn.onclick = function () {
+    tsBtn.disabled = true; tsBtn.textContent = 'Getting sign-in link...';
+    post('tailscale-login').then(function (r) {
+      if (r.url) { window.open(r.url, '_blank'); tsBtn.textContent = 'Sign-in page opened'; }
+      else { tsBtn.textContent = 'No link needed'; }
+      setTimeout(refresh, 4000);
+    });
+  };
+  var rows = '<tr><td>PC name (same network)</td><td><b>' + esc(s.connect.sameNetwork) + '</b></td></tr>';
+  if (s.connect.anywhere) rows += '<tr><td>PC name (anywhere)</td><td><b>' + esc(s.connect.anywhere) + '</b><br><span class="detail">The other device must be signed in to the same Tailscale account.</span></td></tr>';
+  if (s.connect.user) rows += '<tr><td>User name</td><td><b>' + esc(s.connect.user) + '</b></td></tr>';
+  rows += '<tr><td>Password</td><td>The one saved above</td></tr>';
+  $('connect').innerHTML = rows;
+}
+
+function refresh(fillForm) {
+  return fetch('state').then(function (r) { return r.json(); }).then(function (s) { render(s, fillForm === true); });
+}
+
+$('showBtn').onclick = function () {
+  var f = $('password');
+  if (revealed) { f.type = 'password'; revealed = false; $('showBtn').textContent = 'Show'; return; }
+  var show = function () { f.type = 'text'; revealed = true; $('showBtn').textContent = 'Hide'; };
+  if (f.value) { show(); return; }
+  post('reveal').then(function (r) { if (r.password) f.value = r.password; show(); });
+};
+
+$('saveBtn').onclick = function () {
+  var btn = $('saveBtn'), msg = $('msg');
+  btn.disabled = true;
+  msg.className = 'msg';
+  msg.textContent = 'Saving and setting up. This can take a few minutes if Tailscale has to be installed...';
+  post('save', {
+    computerName: $('computerName').value, user: $('user').value, password: $('password').value,
+    makeAdmin: $('makeAdmin').checked, tailscale: $('tailscale').checked
+  }).then(function (r) {
+    btn.disabled = false;
+    if (!r.ok) { msg.className = 'msg err'; msg.textContent = r.error || 'Could not save.'; return; }
+    var problems = r.problems || [];
+    msg.innerHTML = '<span class="ok">Saved.</span>' +
+      (problems.length ? '<br>' + problems.map(function (p) { return '<span class="fix">!</span> ' + esc(p); }).join('<br>') : '');
+    if (r.tailscaleLoginUrl) {
+      window.open(r.tailscaleLoginUrl, '_blank');
+      msg.innerHTML += '<br>Tailscale sign-in opened in a new tab. <a target="_blank" rel="noopener" href="' + esc(r.tailscaleLoginUrl) + '">Open it again</a>';
+    }
+    refresh(false);
+  }).catch(function () { btn.disabled = false; msg.className = 'msg err'; msg.textContent = 'Lost contact with the settings window. Run: rdp-access gui'; });
+};
+
+$('closeBtn').onclick = function () {
+  post('close').then(function () { document.body.innerHTML = '<main><h1>Closed</h1><p class="sub">You can close this tab. To open the page again run: rdp-access gui</p></main>'; });
+};
+
+refresh(true);
+setInterval(function () { refresh(false); }, 8000);
+</script>
+</body>
+</html>
