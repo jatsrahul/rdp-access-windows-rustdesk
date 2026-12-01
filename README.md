@@ -1,12 +1,14 @@
-# rdp-access-windows
+# rdp-access-windows-rustdesk
 
 Turn on Remote Desktop (RDP) on a Windows laptop with one clone and one command, and keep it on. After setup you can open the laptop from the **Windows App** on a Mac or **Remote Desktop Connection** on another Windows PC.
 
 Works on Windows 10 and 11, **including Home**. Windows Home has no Remote Desktop host, so on Home the same setup uses RustDesk instead (see [Windows Home](#windows-home)).
 
+If the laptop runs Windows Pro, Enterprise or Education and you want only what is built into Windows (no RustDesk anywhere), use [rdp-access-windows](https://github.com/jatsrahul/rdp-access-windows).
+
 It is meant for your own laptop. The settings page runs locally and your name and password stay on the laptop.
 
-![test](https://github.com/jatsrahul/rdp-access-windows/actions/workflows/test.yml/badge.svg)
+![test](https://github.com/jatsrahul/rdp-access-windows-rustdesk/actions/workflows/test.yml/badge.svg)
 
 ## Set it up
 
@@ -19,8 +21,8 @@ winget install --id Git.Git -e
 (skip that line if Git is already installed; close and reopen the terminal after it), then:
 
 ```
-git clone https://github.com/jatsrahul/rdp-access-windows.git
-cd rdp-access-windows
+git clone https://github.com/jatsrahul/rdp-access-windows-rustdesk.git
+cd rdp-access-windows-rustdesk
 .\setup.cmd
 ```
 
