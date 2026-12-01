@@ -67,6 +67,16 @@ function Run([string]$Script, [string]$Cmd, [int]$TimeoutSec = 900) {
   Write-Host "----- rdp-access $Cmd -----"; Write-Host $text
   return @{ finished = $done; text = $text }
 }
+function RunCmd([string]$File, [string]$Arg, [int]$TimeoutSec = 900) {
+  # Runs one of the .cmd files the way a person would from a terminal (already elevated here, so no prompt).
+  $out = "$env:TEMP\cmd-$Arg.txt"
+  $p = Start-Process cmd.exe -ArgumentList "/c `"`"$File`" $Arg < NUL`"" -PassThru -RedirectStandardOutput $out -RedirectStandardError "$out.err"
+  $done = $p.WaitForExit($TimeoutSec * 1000)
+  if (-not $done) { $p.Kill() }
+  $text = (Get-Content $out, "$out.err" -Raw -ErrorAction SilentlyContinue) -join "`n"
+  Write-Host "----- $(Split-Path $File -Leaf) $Arg -----"; Write-Host $text
+  return @{ finished = $done; text = $text }
+}
 function RdpOn { return ((Get-ItemProperty $tsKey).fDenyTSConnections -eq 0) }
 function InRdpGroup { return [bool](Get-LocalGroupMember -SID 'S-1-5-32-555' -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "*\$user" }) }
 
@@ -176,7 +186,7 @@ if (-not $HomeMode) {
 }
 
 # ---- 6. running setup again must not open the page
-$again = Run $srcPs1 'setup' 900
+$again = RunCmd (Join-Path $repo 'setup.cmd') '' 900
 Check 'Second setup finishes without opening the page' ($again.finished -and $again.text -match 'not opened again')
 
 # ---- 7. rdp-access gui shows what is saved and keeps the password when left empty
@@ -195,7 +205,9 @@ Post 'close' | Out-Null
 Wait-Exit $proc 'gui'
 
 # ---- 8. status, off, repair, uninstall
-$st = Run $appPs1 'status' 300
+$st = RunCmd (Join-Path $appDir 'rdp-access.cmd') 'status' 300
+$st0 = RunCmd (Join-Path $appDir 'rdp-access.cmd') '' 300
+Check 'rdp-access with no command shows the status' ($st0.finished -and $st0.text -match 'Restart needed')
 Check 'status prints the checklist' ($st.text -match 'Restart needed' -and $st.text -match 'Tailscale needed')
 (Run $appPs1 'off' 120) | Out-Null
 Check 'off: Remote Desktop off' (-not (RdpOn))
